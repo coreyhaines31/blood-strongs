@@ -164,5 +164,5 @@ where it came from, how each license statement was verified, and what the conver
 
 - [blood-versification](https://github.com/coreyhaines31/blood-versification): a versification mapper that converts Bible references between numbering systems
 - [blood-cross-references](https://github.com/coreyhaines31/blood-cross-references): looks up public-domain Treasury of Scripture Knowledge cross references for a verse
-- [blood-lectionary](https://github.com/coreyhaines31/blood-lectionary): returns the appointed readings for a date from the 1662 Book of Common Prayer lectionary, as references
+- [blood-lectionary](https://github.com/coreyhaines31/blood-lectionary): returns the appointed readings for a date from the 1871 revision of the 1662 Book of Common Prayer Table of Lessons, as references
 - [blood-liturgical-calendar](https://github.com/coreyhaines31/blood-liturgical-calendar): computes Western church-year dates and seasons for a given year
