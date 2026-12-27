@@ -1,0 +1,166 @@
+/// Strong's numbers: parsing, normalizing and printing `H430`, `G26` and friends.
+namespace strongs
+
+/// Which of Strong's two dictionaries a number belongs to.
+@derive(Copy, Eq, Show)
+pub enum Language {
+    Hebrew
+    Greek
+}
+
+/// The letter Strong's numbers carry for this language: `H` or `G`.
+pub fn Language.prefix(l: Language) -> str {
+    match l {
+        .Hebrew => "H"
+        .Greek => "G"
+    }
+}
+
+/// The language's name in lower case, as used in JSON output: `hebrew` or `greek`.
+pub fn Language.name(l: Language) -> str {
+    match l {
+        .Hebrew => "hebrew"
+        .Greek => "greek"
+    }
+}
+
+/// A normalized Strong's number, such as Hebrew 430 or Greek 26.
+@derive(Copy, Eq, Show)
+pub struct Id {
+    pub language: Language
+    pub number: u64
+}
+
+/// The longest number Strong's numbering uses has five digits (SWORD pads to `08674`).
+const MAX_DIGITS: u64 = 5
+
+/// Why some text is not a Strong's number.
+@derive(Copy, Eq, Show)
+pub enum Problem {
+    /// The text was empty or only spaces.
+    Empty
+    /// The text was a bare number and no default language was given.
+    NoLanguage
+    /// The text held something other than an `H`/`G` prefix and digits.
+    NotANumber
+    /// The number was zero; Strong's numbering starts at 1.
+    Zero
+    /// The number had more than five significant digits.
+    TooLong
+    /// The prefix named one language and the caller asked for the other.
+    LanguageConflict
+}
+
+/// A failure: `input` is not a Strong's number, for the reason in `problem`.
+pub struct InvalidNumber {
+    pub input: str
+    pub problem: Problem
+}
+
+/// A sentence explaining the problem, for error messages.
+pub fn InvalidNumber.message(e: InvalidNumber) -> str {
+    let what = match e.problem {
+        .Empty => "is empty"
+        .NoLanguage => "has no H or G prefix; pass --hebrew or --greek"
+        .NotANumber => "is not a Strong's number like H430 or G26"
+        .Zero => "is zero; Strong's numbers start at 1"
+        .TooLong => "has more than five digits"
+        .LanguageConflict => "has a prefix that disagrees with the language asked for"
+    }
+    "\"${e.input}\" $what"
+}
+
+/// Parses a Strong's number with its language prefix: `H430`, `h0430`, `G26`, `g0026`.
+pub fn Id.parse(text: str) -> Id fails { InvalidNumber } {
+    Id.parse_with(text, .None)?
+}
+
+/// Parses a Strong's number, using `language` when the text is a bare number such as `430`.
+///
+/// The prefix is case-insensitive and leading zeros are ignored. When `language` is given
+/// and the text also has a prefix, both must agree.
+pub fn Id.parse_with(text: str, language: Option<Language>) -> Id fails { InvalidNumber } {
+    let s = text.trim()
+    if s.is_empty() {
+        fail InvalidNumber { input: text.clone(), problem: .Empty }
+    }
+    let first = s.byte(0)
+    let lang: Option<Language> = if first == 'H' || first == 'h' {
+        .Some(Language.Hebrew)
+    } else if first == 'G' || first == 'g' {
+        .Some(Language.Greek)
+    } else {
+        .None
+    }
+    let start: u64 = if lang.is_some() { 1 } else { 0 }
+    let chosen = match lang {
+        .Some(l) => {
+            if language is .Some(want) && want != l {
+                fail InvalidNumber { input: text.clone(), problem: .LanguageConflict }
+            }
+            l
+        }
+        .None => {
+            let .Some(want) = language else {
+                if all_digits(s, 0) {
+                    fail InvalidNumber { input: text.clone(), problem: .NoLanguage }
+                }
+                fail InvalidNumber { input: text.clone(), problem: .NotANumber }
+            }
+            want
+        }
+    }
+    if start >= s.len() || !all_digits(s, start) {
+        fail InvalidNumber { input: text.clone(), problem: .NotANumber }
+    }
+    let i = start
+    while i < s.len() && s.byte(i) == '0' {
+        i += 1
+    }
+    if s.len() - i > MAX_DIGITS {
+        fail InvalidNumber { input: text.clone(), problem: .TooLong }
+    }
+    let n: u64 = 0
+    while i < s.len() {
+        n = n * 10 + (s.byte(i) - '0').to_u64()
+        i += 1
+    }
+    if n == 0 {
+        fail InvalidNumber { input: text.clone(), problem: .Zero }
+    }
+    Id { language: chosen, number: n }
+}
+
+/// The canonical form: `H430`, `G26`.
+pub fn Id.to_str(id: Id) -> str {
+    let s = id.language.prefix().clone()
+    std.text.push_u64(mut s, id.number)
+    s
+}
+
+/// The zero-padded form used by many Bible tools: `H0430`, `G0026`.
+pub fn Id.padded(id: Id) -> str {
+    let s = id.language.prefix().clone()
+    let n = id.number
+    let digits: u64 = 1
+    let limit: u64 = 10
+    while n >= limit {
+        digits += 1
+        limit *= 10
+    }
+    for _ in digits..4 {
+        s.push("0")
+    }
+    std.text.push_u64(mut s, n)
+    s
+}
+
+priv fn all_digits(s: str, from: u64) -> bool {
+    for i in from..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    true
+}
