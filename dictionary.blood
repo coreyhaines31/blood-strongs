@@ -1,0 +1,204 @@
+/// Strong's Hebrew and Greek dictionaries: loading the bundled TSV data, lookup and prefix search.
+namespace strongs
+
+/// One entry of Strong's dictionary, in Strong's own wording.
+pub struct Entry {
+    pub id: Id
+    /// The word in its original script. Greek only: the public-domain Hebrew source has none.
+    pub lemma: str
+    pub transliteration: str
+    pub pronunciation: str
+    /// Other forms Strong lists in the heading, such as "or ἀπώθομαι ap-o'-thom-ahee".
+    pub variants: str
+    pub derivation: str
+    pub definition: str
+    /// Strong's list after ":--" of how the King James Version renders the word.
+    pub usage: str
+    /// Other Strong's numbers this entry points to.
+    pub refs: Vec<Id>
+}
+
+/// Whether Strong left this number unused (G2717, G3203 to G3302).
+pub fn Entry.is_unused(e: Entry) -> bool {
+    e.definition == UNUSED && e.transliteration.is_empty()
+}
+
+const UNUSED: str = "Not Used"
+
+/// The answer to a lookup.
+pub enum Lookup {
+    /// The dictionary has this entry.
+    Found(Entry)
+    /// Strong's numbering skips this number on purpose.
+    Unused(Id)
+    /// The number is past the end of the dictionary, such as H9000.
+    Missing(Id)
+}
+
+/// The data was not in the format `tools/convert.py` writes.
+pub struct DataError {
+    pub file: str
+    pub line: u64
+    pub reason: str
+}
+
+/// `file:line: reason`, for error messages.
+pub fn DataError.message(e: DataError) -> str {
+    "${e.file}:${e.line}: ${e.reason}"
+}
+
+/// Both dictionaries, each indexed by number.
+pub struct Dictionary {
+    priv hebrew: Vec<Entry>
+    priv greek: Vec<Entry>
+}
+
+/// The header row both TSV files start with.
+pub const HEADER: str = "number\tlemma\ttransliteration\tpronunciation\tvariants\tderivation\tdefinition\tusage\trefs"
+
+/// The file names inside a data directory.
+pub const HEBREW_FILE: str = "hebrew.tsv"
+pub const GREEK_FILE: str = "greek.tsv"
+
+/// Reads `hebrew.tsv` and `greek.tsv` from `dir`, such as this repository's `data` directory.
+pub fn Dictionary.load(dir: str) -> Dictionary needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, DataError } {
+    let hebrew = std.sys.Fs.read_text(std.path.join(dir, HEBREW_FILE))?
+    let greek = std.sys.Fs.read_text(std.path.join(dir, GREEK_FILE))?
+    Dictionary.parse(hebrew, greek)?
+}
+
+/// Builds a dictionary from the text of the two TSV files.
+pub fn Dictionary.parse(hebrew_tsv: str, greek_tsv: str) -> Dictionary fails { DataError } {
+    Dictionary {
+        hebrew: parse_table(hebrew_tsv, .Hebrew, HEBREW_FILE)?
+        greek: parse_table(greek_tsv, .Greek, GREEK_FILE)?
+    }
+}
+
+/// How many entries the dictionary has for `language`, counting unused numbers.
+pub fn Dictionary.count(d: Dictionary, language: Language) -> u64 {
+    d.table(language).len()
+}
+
+/// Looks up a parsed Strong's number.
+pub fn Dictionary.lookup(d: Dictionary, id: Id) -> Lookup {
+    let table = d.table(id.language)
+    let .Some(e) = table.get_view(id.number - 1) else {
+        return .Missing(id)
+    }
+    if e.is_unused() {
+        return .Unused(id)
+    }
+    .Found(e.to_owned())
+}
+
+/// Parses `text` as a Strong's number (see `Id.parse_with`) and looks it up.
+pub fn Dictionary.lookup_str(d: Dictionary, text: str, language: Option<Language>) -> Lookup fails { InvalidNumber } {
+    d.lookup(Id.parse_with(text, language)?)
+}
+
+/// Entries whose transliteration or lemma starts with `prefix`, in number order, at most `limit`.
+///
+/// Matching ignores case, the accents on transliterated letters (`agape` finds `agápē`) and the
+/// apostrophes and backquotes Strong uses for aleph and ayin (`elohiym` finds `'elohiym`).
+/// Greek lemmas match by case only, so `ἀγάπ` finds `ἀγάπη` but `αγαπ` does not.
+/// `language` limits the search to one dictionary. An empty prefix matches nothing.
+pub fn Dictionary.search(d: Dictionary, prefix: str, language: Option<Language>, limit: u64) -> Vec<Entry> {
+    let found: Vec<Entry> = []
+    let key = fold(prefix)
+    if key.is_empty() {
+        return found
+    }
+    for l in [Language.Hebrew, Language.Greek] {
+        if language is .Some(want) && want != l {
+            continue
+        }
+        for e in d.table(l) {
+            if found.len() >= limit {
+                return found
+            }
+            if fold(e.transliteration).starts_with(key) || fold(e.lemma).starts_with(key) {
+                found.push(e.clone())
+            }
+        }
+    }
+    found
+}
+
+priv fn Dictionary.table(d: Dictionary, language: Language) -> view Vec<Entry> {
+    match language {
+        .Hebrew => d.hebrew
+        .Greek => d.greek
+    }
+}
+
+priv fn parse_table(text: str, language: Language, file: str) -> Vec<Entry> fails { DataError } {
+    let lines = text.lines()
+    if lines.is_empty() || lines[0] != HEADER {
+        fail DataError { file: file.clone(), line: 1, reason: "missing or unexpected header row" }
+    }
+    let entries: Vec<Entry> = Vec.with_capacity(lines.len())
+    for i in 1..lines.len() {
+        let line_no = i + 1
+        let f = lines[i].split("\t")
+        if f.len() != 9 {
+            fail DataError { file: file.clone(), line: line_no, reason: "expected 9 tab-separated columns, found ${f.len()}" }
+        }
+        let id = Id.parse(f[0]) catch {
+            InvalidNumber { .. } => fail DataError { file: file.clone(), line: line_no, reason: "bad number \"${f[0]}\"" },
+        }
+        if id.language != language || id.number != i {
+            fail DataError { file: file.clone(), line: line_no, reason: "expected ${language.prefix()}$i, found ${f[0]}" }
+        }
+        let refs: Vec<Id> = []
+        if !f[8].is_empty() {
+            for r in f[8].split(",") {
+                let ref_id = Id.parse(r) catch {
+                    InvalidNumber { .. } => fail DataError { file: file.clone(), line: line_no, reason: "bad reference \"$r\"" },
+                }
+                refs.push(ref_id)
+            }
+        }
+        entries.push(Entry {
+            id
+            lemma: f[1].clone()
+            transliteration: f[2].clone()
+            pronunciation: f[3].clone()
+            variants: f[4].clone()
+            derivation: f[5].clone()
+            definition: f[6].clone()
+            usage: f[7].clone()
+            refs
+        })
+    }
+    entries
+}
+
+/// `s` in lower case, with accents dropped from the Latin letters Strong's transliterations
+/// use, and without apostrophes or backquotes.
+priv fn fold(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        let base = fold_latin(c)
+        if base == 0 {
+            continue
+        }
+        std.text.push_char(mut out, std.text.fold_char(base))
+    }
+    out
+}
+
+/// The unaccented letter for an accented Latin letter, `0` for a character search ignores,
+/// or `c` itself.
+priv fn fold_latin(c: std.text.Char) -> std.text.Char {
+    match c {
+        0x27 | 0x60 | 0x2019 => 0
+        0xC0 | 0xC1 | 0xC2 | 0xC3 | 0xC4 | 0xC5 | 0xE0 | 0xE1 | 0xE2 | 0xE3 | 0xE4 | 0xE5 | 0x100 | 0x101 => 'a'
+        0xC8 | 0xC9 | 0xCA | 0xCB | 0xE8 | 0xE9 | 0xEA | 0xEB | 0x112 | 0x113 | 0x1E14 | 0x1E15 | 0x1E16 | 0x1E17 => 'e'
+        0xCC | 0xCD | 0xCE | 0xCF | 0xEC | 0xED | 0xEE | 0xEF | 0x12A | 0x12B | 0x1E2E | 0x1E2F => 'i'
+        0xD2 | 0xD3 | 0xD4 | 0xD5 | 0xD6 | 0xF2 | 0xF3 | 0xF4 | 0xF5 | 0xF6 | 0x14C | 0x14D | 0x1E50 | 0x1E51 | 0x1E52 | 0x1E53 => 'o'
+        0xD9 | 0xDA | 0xDB | 0xDC | 0xF9 | 0xFA | 0xFB | 0xFC | 0x16A | 0x16B => 'u'
+        0xDD | 0xFD | 0xFF | 0x176 | 0x177 => 'y'
+        _ => c
+    }
+}
