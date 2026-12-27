@@ -1,0 +1,302 @@
+/// The `strongs` command: look up or search Strong's dictionary entries from the shell.
+namespace strongs.cli
+
+pub const USAGE: str = """
+    usage: strongs [options] NUMBER...
+           strongs search [options] PREFIX
+
+    Look up entries in Strong's public-domain Hebrew and Greek dictionaries (1890).
+
+      NUMBER         a Strong's number: H430, G26, h0430, g0026, or 430 with --hebrew or --greek
+      search PREFIX  list entries whose transliteration or Greek lemma starts with PREFIX
+                     (ignores case and transliteration accents: "agape" finds agápē)
+
+    options:
+      --hebrew       read bare numbers as Hebrew; search only Hebrew
+      --greek        read bare numbers as Greek; search only Greek
+      --json         print one JSON object per line
+      --data DIR     directory holding hebrew.tsv and greek.tsv
+                     (default: $$STRONGS_DATA, else ./data)
+      --limit N      search: print at most N entries (default 20)
+      -h, --help     show this help
+
+    exit status: 0 all found, 1 a number or search found nothing,
+                 2 bad usage or an invalid number, 3 the data could not be read
+    """
+
+pub const EXIT_OK: u8 = 0
+pub const EXIT_NOT_FOUND: u8 = 1
+pub const EXIT_USAGE: u8 = 2
+pub const EXIT_DATA: u8 = 3
+
+const DEFAULT_LIMIT: u64 = 20
+
+/// What the command line asked for.
+pub struct Request {
+    pub search: bool
+    pub queries: Vec<str>
+    pub language: Option<strongs.Language>
+    pub json: bool
+    pub data: Option<str>
+    pub limit: u64
+    pub help: bool
+}
+
+/// The command line made no sense; `message` says why.
+pub struct UsageError {
+    pub message: str
+}
+
+/// Parses arguments (without the program name).
+pub fn Request.parse(args: Vec<str>) -> Request fails { UsageError } {
+    let r = Request { search: false, queries: [], language: .None, json: false, data: .None, limit: DEFAULT_LIMIT, help: false }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a == "-h" || a == "--help" {
+            r.help = true
+        } else if a == "--json" {
+            r.json = true
+        } else if a == "--hebrew" || a == "--greek" {
+            let l: strongs.Language = if a == "--hebrew" { .Hebrew } else { .Greek }
+            if r.language is .Some(prev) && prev != l {
+                fail UsageError { message: "--hebrew and --greek cannot be used together" }
+            }
+            r.language = .Some(l)
+        } else if a == "--data" || a == "--limit" {
+            if i >= args.len() {
+                fail UsageError { message: "$a needs a value" }
+            }
+            let v = args[i].clone()
+            i += 1
+            if a == "--data" {
+                r.data = .Some(v)
+            } else {
+                let n = std.num.parse_u64(v) catch {
+                    _ => fail UsageError { message: "--limit needs a positive number, not \"$v\"" },
+                }
+                if n == 0 {
+                    fail UsageError { message: "--limit needs a positive number, not \"$v\"" }
+                }
+                r.limit = n
+            }
+        } else if a.starts_with("-") && a.len() > 1 {
+            fail UsageError { message: "unknown option $a" }
+        } else if a == "search" && r.queries.is_empty() && !r.search {
+            r.search = true
+        } else {
+            r.queries.push(a)
+        }
+    }
+    if r.help {
+        return r
+    }
+    if r.search && r.queries.len() != 1 {
+        fail UsageError { message: "search takes one PREFIX" }
+    }
+    if r.queries.is_empty() {
+        fail UsageError { message: "give a Strong's number such as H430 or G26" }
+    }
+    r
+}
+
+/// Runs the command with `args` (without the program name) and returns its exit status.
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let req = Request.parse(args) catch {
+        UsageError { message } => {
+            std.sys.Stdio.eprintln("strongs: $message\nTry 'strongs --help'.")
+            return EXIT_USAGE
+        },
+    }
+    if req.help {
+        return emit(USAGE, EXIT_OK)
+    }
+    let dir = match req.data.clone() {
+        .Some(d) => d
+        .None => std.sys.Env.var_non_empty("STRONGS_DATA") ?? "data"
+    }
+    let d = try { strongs.Dictionary.load(dir)? } catch {
+        std.sys.IoError { path, .. } => return data_failure(dir, "cannot read $path"),
+        std.Malformed { .. } => return data_failure(dir, "a data file is not valid UTF-8"),
+        strongs.DataError { file, line, reason } => return data_failure(dir, "$file:$line: $reason"),
+    }
+    if req.search {
+        search(d, req)
+    } else {
+        lookup(d, req)
+    }
+}
+
+/// The program entry: `strongs H430`, `strongs G26 --json`, `strongs search agape`.
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    run(std.os.args())
+}
+
+priv fn data_failure(dir: str, why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("strongs: no Strong's data in \"$dir\": $why\nPass --data DIR or set STRONGS_DATA to the directory holding hebrew.tsv and greek.tsv.")
+    EXIT_DATA
+}
+
+priv fn emit(out: str, status: u8) -> u8 needs { std.sys.Stdio } {
+    let ok = try { std.sys.Stdio.write_out_or_broken_pipe(out)? } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !ok && status == EXIT_OK {
+        return EXIT_NOT_FOUND
+    }
+    status
+}
+
+priv fn lookup(d: strongs.Dictionary, req: Request) -> u8 needs { std.sys.Stdio } {
+    let out = ""
+    let status = EXIT_OK
+    for q in req.queries {
+        let found = try { d.lookup_str(q, req.language)? } catch {
+            strongs.InvalidNumber { input, problem } => {
+                let e = strongs.InvalidNumber { input, problem }
+                if req.json {
+                    out.push(error_json(q, .None, "invalid_number", e.message()))
+                } else {
+                    std.sys.Stdio.eprintln("strongs: ${e.message()}")
+                }
+                status = EXIT_USAGE
+                continue
+            },
+        }
+        match found {
+            .Found(e) => {
+                if req.json {
+                    out.push(entry_json(q, e))
+                } else {
+                    if !out.is_empty() {
+                        out.push("\n")
+                    }
+                    out.push(entry_text(e))
+                }
+            }
+            .Unused(id) => {
+                let message = "${id.to_str()} is a number Strong left unused"
+                if req.json {
+                    out.push(error_json(q, .Some(id), "unused", message))
+                } else {
+                    std.sys.Stdio.eprintln("strongs: $message")
+                }
+                if status == EXIT_OK {
+                    status = EXIT_NOT_FOUND
+                }
+            }
+            .Missing(id) => {
+                let last = d.count(id.language)
+                let message = "${id.to_str()} is not in Strong's dictionary (${id.language.prefix()}1 to ${id.language.prefix()}$last)"
+                if req.json {
+                    out.push(error_json(q, .Some(id), "not_found", message))
+                } else {
+                    std.sys.Stdio.eprintln("strongs: $message")
+                }
+                if status == EXIT_OK {
+                    status = EXIT_NOT_FOUND
+                }
+            }
+        }
+    }
+    emit(out, status)
+}
+
+priv fn search(d: strongs.Dictionary, req: Request) -> u8 needs { std.sys.Stdio } {
+    let q = req.queries[0].clone()
+    let hits = d.search(q, req.language, req.limit)
+    let out = ""
+    for e in hits {
+        if req.json {
+            out.push(entry_json(q, e))
+        } else {
+            out.push(summary_text(e))
+        }
+    }
+    if hits.is_empty() {
+        if req.json {
+            out.push(error_json(q, .None, "not_found", "no entry starts with \"$q\""))
+        } else {
+            std.sys.Stdio.eprintln("strongs: no entry starts with \"$q\"")
+        }
+        return emit(out, EXIT_NOT_FOUND)
+    }
+    emit(out, EXIT_OK)
+}
+
+/// An entry as labeled lines, for reading in a terminal.
+pub fn entry_text(e: strongs.Entry) -> str {
+    let out = e.id.to_str()
+    if !e.lemma.is_empty() {
+        out.push("  ${e.lemma}")
+    }
+    out.push("  ${e.transliteration}\n")
+    field(mut out, "pronunciation", e.pronunciation)
+    field(mut out, "variants", e.variants)
+    field(mut out, "derivation", e.derivation)
+    field(mut out, "definition", e.definition)
+    field(mut out, "KJV usage", e.usage)
+    if !e.refs.is_empty() {
+        field(mut out, "see also", std.text.join([r.to_str() for r in e.refs], ", "))
+    }
+    out
+}
+
+/// An entry on one line, for search results.
+pub fn summary_text(e: strongs.Entry) -> str {
+    let out = e.id.to_str()
+    out.push("\t")
+    if !e.lemma.is_empty() {
+        out.push("${e.lemma} ")
+    }
+    out.push(e.transliteration)
+    out.push("\t")
+    out.push(if e.definition.is_empty() { e.derivation } else { e.definition })
+    out.push("\n")
+    out
+}
+
+priv fn field(mut out: str, label: str, value: str) {
+    if value.is_empty() {
+        return
+    }
+    out.push("  $label:")
+    for _ in label.len()..14 {
+        out.push(" ")
+    }
+    out.push("$value\n")
+}
+
+/// An entry as one line of JSON. Empty text fields are `null`.
+pub fn entry_json(query: str, e: strongs.Entry) -> str {
+    let out = "{\"query\":${std.json.encode(query)},\"found\":true,\"number\":${std.json.encode(e.id.to_str())}"
+    out.push(",\"padded\":${std.json.encode(e.id.padded())},\"language\":\"${e.id.language.name()}\"")
+    json_field(mut out, "lemma", e.lemma)
+    json_field(mut out, "transliteration", e.transliteration)
+    json_field(mut out, "pronunciation", e.pronunciation)
+    json_field(mut out, "variants", e.variants)
+    json_field(mut out, "derivation", e.derivation)
+    json_field(mut out, "definition", e.definition)
+    json_field(mut out, "usage", e.usage)
+    out.push(",\"refs\":${std.json.encode([r.to_str() for r in e.refs])}}\n")
+    out
+}
+
+/// A lookup that found no entry, as one line of JSON.
+pub fn error_json(query: str, id: Option<strongs.Id>, error: str, message: str) -> str {
+    let out = "{\"query\":${std.json.encode(query)},\"found\":false"
+    if id is .Some(i) {
+        out.push(",\"number\":${std.json.encode(i.to_str())},\"language\":\"${i.language.name()}\"")
+    }
+    out.push(",\"error\":\"$error\",\"message\":${std.json.encode(message)}}\n")
+    out
+}
+
+priv fn json_field(mut out: str, name: str, value: str) {
+    if value.is_empty() {
+        out.push(",\"$name\":null")
+    } else {
+        out.push(",\"$name\":${std.json.encode(value)}")
+    }
+}

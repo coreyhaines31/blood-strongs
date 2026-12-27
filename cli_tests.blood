@@ -1,0 +1,143 @@
+namespace strongs.cli
+
+/// Runs the command against the real data directory with captured output.
+/// Returns the exit status, stdout and stderr.
+priv fn check_run(args: Vec<str>) -> (u8, str, str) needs { std.sys.Fs } fails { std.Malformed } {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        let status = run(args)
+        (status, std.sys.Stdio.Capture.stdout_text()?, std.sys.Stdio.Capture.stderr_text()?)
+    }
+}
+
+test "strongs H430 prints the entry" {
+    provide { std.sys.SystemFs } {
+        let (status, out, err) = check_run(["H430"])?
+        assert status == EXIT_OK
+        assert err == ""
+        assert out.starts_with("H430  'elohiym\n  pronunciation: el-o-heem'\n  derivation:    plural of 433;\n")
+        assert out.contains("\n  KJV usage:     angels, X exceeding,")
+        assert out.ends_with("\n  see also:      H433\n")
+    }
+}
+
+test "strongs G26 --json prints one JSON object" {
+    provide { std.sys.SystemFs } {
+        let (status, out, _) = check_run(["G26", "--json"])?
+        assert status == EXIT_OK
+        let line = out.trim()
+        assert !line.contains("\n")
+        let c = std.json.Cursor.new(std.bytes.of_str(line))
+        assert c.field("query")?.as_str()? == "G26"
+        assert c.field("found")?.as_bool()?
+        assert c.field("number")?.as_str()? == "G26"
+        assert c.field("padded")?.as_str()? == "G0026"
+        assert c.field("language")?.as_str()? == "greek"
+        assert c.field("lemma")?.as_str()? == "ἀγάπη"
+        assert c.field("transliteration")?.as_str()? == "agápē"
+        assert c.field("pronunciation")?.as_str()? == "ag-ah'-pay"
+        assert c.field("derivation")?.as_str()? == "from G25;"
+        assert c.field("usage")?.as_str()? == "(feast of) charity(-ably), dear, love."
+        assert line.contains("\"variants\":null")
+        assert line.ends_with("\"refs\":[\"G25\"]}")
+    }
+}
+
+test "Hebrew JSON has a null lemma" {
+    provide { std.sys.SystemFs } {
+        let (status, out, _) = check_run(["--json", "--hebrew", "0430"])?
+        assert status == EXIT_OK
+        assert out.starts_with("{\"query\":\"0430\",\"found\":true,\"number\":\"H430\",\"padded\":\"H0430\",\"language\":\"hebrew\",\"lemma\":null,")
+    }
+}
+
+test "bare numbers need --hebrew or --greek" {
+    provide { std.sys.SystemFs } {
+        let (status, out, err) = check_run(["430"])?
+        assert status == EXIT_USAGE
+        assert out == ""
+        assert err.contains("\"430\" has no H or G prefix")
+        let (s2, o2, _) = check_run(["430", "--greek"])?
+        assert s2 == EXIT_OK
+        assert o2.starts_with("G430  ")
+    }
+}
+
+test "unknown and unused numbers exit 1" {
+    provide { std.sys.SystemFs } {
+        let (status, _, err) = check_run(["H9999"])?
+        assert status == EXIT_NOT_FOUND
+        assert err.contains("H9999 is not in Strong's dictionary (H1 to H8674)")
+        let (s2, _, e2) = check_run(["G3203"])?
+        assert s2 == EXIT_NOT_FOUND
+        assert e2.contains("G3203 is a number Strong left unused")
+        let (s3, o3, _) = check_run(["G5625", "--json"])?
+        assert s3 == EXIT_NOT_FOUND
+        assert o3.starts_with("{\"query\":\"G5625\",\"found\":false,\"number\":\"G5625\",\"language\":\"greek\",\"error\":\"not_found\",")
+    }
+}
+
+test "invalid input exits 2 even next to good numbers" {
+    provide { std.sys.SystemFs } {
+        let (status, out, err) = check_run(["G26", "X1", "H9999"])?
+        assert status == EXIT_USAGE
+        assert out.starts_with("G26  ")
+        assert err.contains("\"X1\" is not a Strong's number")
+        let (s2, o2, _) = check_run(["--json", "H0"])?
+        assert s2 == EXIT_USAGE
+        assert o2.contains("\"error\":\"invalid_number\"")
+    }
+}
+
+test "several numbers print in order" {
+    provide { std.sys.SystemFs } {
+        let (status, out, _) = check_run(["H1", "G3056", "--json"])?
+        assert status == EXIT_OK
+        let lines = out.lines()
+        assert lines.len() == 2
+        assert lines[0].starts_with("{\"query\":\"H1\",")
+        assert lines[1].starts_with("{\"query\":\"G3056\",")
+    }
+}
+
+test "search lists matching entries one per line" {
+    provide { std.sys.SystemFs } {
+        let (status, out, _) = check_run(["search", "agape"])?
+        assert status == EXIT_OK
+        assert out == "G26\tἀγάπη agápē\tlove, i.e. affection or benevolence; specially (plural) a love-feast\nG27\tἀγαπητός agapētós\tbeloved\n"
+        let (s2, o2, _) = check_run(["search", "--hebrew", "--limit", "1", "ab"])?
+        assert s2 == EXIT_OK
+        assert o2.lines().len() == 1 && o2.starts_with("H1\t'ab\t")
+        let (s3, _, e3) = check_run(["search", "qqqq"])?
+        assert s3 == EXIT_NOT_FOUND
+        assert e3.contains("no entry starts with \"qqqq\"")
+    }
+}
+
+test "help prints usage and exits 0" {
+    provide { std.sys.SystemFs } {
+        let (status, out, _) = check_run(["--help"])?
+        assert status == EXIT_OK
+        assert out == USAGE
+        assert out.contains("(default: $$STRONGS_DATA, else ./data)")
+    }
+}
+
+test "bad usage exits 2" {
+    provide { std.sys.SystemFs } {
+        let cases: Vec<Vec<str>> = [[], ["--frobnicate"], ["--data"], ["--limit", "0", "search", "a"], ["--hebrew", "--greek", "1"], ["search"], ["search", "a", "b"]]
+        for args in cases {
+            let (status, out, err) = check_run(args)?
+            assert status == EXIT_USAGE
+            assert out == ""
+            assert err.contains("Try 'strongs --help'.")
+        }
+    }
+}
+
+test "a missing data directory exits 3" {
+    provide { std.sys.SystemFs } {
+        let (status, _, err) = check_run(["--data", "no/such/dir", "H1"])?
+        assert status == EXIT_DATA
+        assert err.contains("no Strong's data in \"no/such/dir\"")
+    }
+}

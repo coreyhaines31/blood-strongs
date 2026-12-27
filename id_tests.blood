@@ -1,0 +1,62 @@
+namespace strongs
+
+priv fn problem_of(text: str, language: Option<Language>) -> Option<Problem> {
+    try {
+        let _ = Id.parse_with(text, language)?
+        .None
+    } catch {
+        InvalidNumber { problem, .. } => .Some(problem),
+    }
+}
+
+test "prefixed numbers parse in any case and with leading zeros" {
+    assert Id.parse("H430")? == Id { language: .Hebrew, number: 430 }
+    assert Id.parse("H0430")? == Id { language: .Hebrew, number: 430 }
+    assert Id.parse("h00430")? == Id { language: .Hebrew, number: 430 }
+    assert Id.parse("G26")? == Id { language: .Greek, number: 26 }
+    assert Id.parse("g0026")? == Id { language: .Greek, number: 26 }
+    assert Id.parse("  G3056 ")? == Id { language: .Greek, number: 3056 }
+}
+
+test "a bare number takes the language passed in" {
+    assert Id.parse_with("430", .Some(Language.Hebrew))? == Id { language: .Hebrew, number: 430 }
+    assert Id.parse_with("0026", .Some(Language.Greek))? == Id { language: .Greek, number: 26 }
+    assert Id.parse_with("G26", .Some(Language.Greek))? == Id { language: .Greek, number: 26 }
+}
+
+test "invalid input names its problem" {
+    assert problem_of("", .None) == .Some(Problem.Empty)
+    assert problem_of("   ", .None) == .Some(Problem.Empty)
+    assert problem_of("430", .None) == .Some(Problem.NoLanguage)
+    assert problem_of("H", .None) == .Some(Problem.NotANumber)
+    assert problem_of("X430", .None) == .Some(Problem.NotANumber)
+    assert problem_of("H43a", .None) == .Some(Problem.NotANumber)
+    assert problem_of("H-1", .None) == .Some(Problem.NotANumber)
+    assert problem_of("HG1", .None) == .Some(Problem.NotANumber)
+    assert problem_of("H 430", .None) == .Some(Problem.NotANumber)
+    assert problem_of("H0", .None) == .Some(Problem.Zero)
+    assert problem_of("G0000", .None) == .Some(Problem.Zero)
+    assert problem_of("H123456", .None) == .Some(Problem.TooLong)
+    assert problem_of("H99999999999999999999999", .None) == .Some(Problem.TooLong)
+    assert problem_of("H430", .Some(Language.Greek)) == .Some(Problem.LanguageConflict)
+    assert problem_of("abc", .Some(Language.Greek)) == .Some(Problem.NotANumber)
+}
+
+test "leading zeros do not count toward the five-digit limit" {
+    assert Id.parse("H0000008674")? == Id { language: .Hebrew, number: 8674 }
+    assert Id.parse("G99999")? == Id { language: .Greek, number: 99999 }
+}
+
+test "numbers print in canonical and padded forms" {
+    assert Id { language: .Hebrew, number: 430 }.to_str() == "H430"
+    assert Id { language: .Greek, number: 26 }.to_str() == "G26"
+    assert Id { language: .Hebrew, number: 1 }.padded() == "H0001"
+    assert Id { language: .Greek, number: 26 }.padded() == "G0026"
+    assert Id { language: .Hebrew, number: 8674 }.padded() == "H8674"
+    assert Id { language: .Hebrew, number: 12345 }.padded() == "H12345"
+}
+
+test "error messages quote the input" {
+    let e = InvalidNumber { input: "430", problem: .NoLanguage }
+    assert e.message() == "\"430\" has no H or G prefix; pass --hebrew or --greek"
+}

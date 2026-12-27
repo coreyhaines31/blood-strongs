@@ -1,0 +1,185 @@
+namespace strongs
+
+/// The dictionary in this repository's data directory (tests run from the package root).
+priv fn bundled() -> Dictionary needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, DataError } {
+    Dictionary.load("data")?
+}
+
+priv fn found(move l: Lookup) -> Option<Entry> {
+    match move l {
+        .Found(e) => .Some(e)
+        _ => .None
+    }
+}
+
+priv fn hebrew(n: u64) -> Id { Id { language: .Hebrew, number: n } }
+
+priv fn greek(n: u64) -> Id { Id { language: .Greek, number: n } }
+
+priv fn ids(entries: Vec<Entry>) -> Vec<str> {
+    [e.id.to_str() for e in entries]
+}
+
+const ROW_H1: str = "H1\t\t'ab\tawb\t\ta primitive word;\tfather\tchief.\t"
+
+priv fn data_error_line(hebrew_tsv: str, greek_tsv: str) -> u64 {
+    try {
+        let _ = Dictionary.parse(hebrew_tsv, greek_tsv)?
+        0
+    } catch {
+        DataError { line, .. } => line,
+    }
+}
+
+test "bundled data has every Hebrew and Greek number" {
+    provide { std.sys.Host } {
+        let d = bundled()?
+        assert d.count(.Hebrew) == 8674
+        assert d.count(.Greek) == 5624
+    }
+}
+
+test "H1 is father" {
+    provide { std.sys.Host } {
+        let .Some(e) = found(bundled()?.lookup(hebrew(1))) else { fail NotFound {} }
+        assert e.id == hebrew(1)
+        assert e.lemma == ""
+        assert e.transliteration == "'ab"
+        assert e.pronunciation == "awb"
+        assert e.derivation == "a primitive word;"
+        assert e.definition.starts_with("father, in a literal and immediate")
+        assert e.usage.starts_with("chief, (fore-)father(-less)")
+        assert e.refs.is_empty()
+    }
+}
+
+test "H430 is elohiym, plural of 433" {
+    provide { std.sys.Host } {
+        let .Some(e) = found(bundled()?.lookup(hebrew(430))) else { fail NotFound {} }
+        assert e.transliteration == "'elohiym"
+        assert e.pronunciation == "el-o-heem'"
+        assert e.derivation == "plural of 433;"
+        assert e.definition.starts_with("gods in the ordinary sense; but specifically used")
+        assert e.usage == "angels, X exceeding, God (gods)(-dess, -ly), X (very) great, judges, X mighty."
+        assert e.refs.len() == 1 && e.refs[0] == hebrew(433)
+    }
+}
+
+test "G26 is agape, from G25" {
+    provide { std.sys.Host } {
+        let .Some(e) = found(bundled()?.lookup(greek(26))) else { fail NotFound {} }
+        assert e.lemma == "ἀγάπη"
+        assert e.transliteration == "agápē"
+        assert e.pronunciation == "ag-ah'-pay"
+        assert e.derivation == "from G25;"
+        assert e.definition == "love, i.e. affection or benevolence; specially (plural) a love-feast"
+        assert e.usage == "(feast of) charity(-ably), dear, love."
+        assert e.refs.len() == 1 && e.refs[0] == greek(25)
+    }
+}
+
+test "G3056 is logos, from G3004" {
+    provide { std.sys.Host } {
+        let .Some(e) = found(bundled()?.lookup(greek(3056))) else { fail NotFound {} }
+        assert e.lemma == "λόγος"
+        assert e.transliteration == "lógos"
+        assert e.pronunciation == "log'-os"
+        assert e.derivation == "from G3004;"
+        assert e.definition.contains("the Divine Expression (i.e. Christ)")
+        assert e.usage.ends_with("utterance, word, work.")
+    }
+}
+
+test "the last entries are H8674 and G5624" {
+    provide { std.sys.Host } {
+        let d = bundled()?
+        let .Some(h) = found(d.lookup(hebrew(8674))) else { fail NotFound {} }
+        assert h.transliteration == "Tattnay"
+        assert h.definition == "Tattenai, a Persian"
+        let .Some(g) = found(d.lookup(greek(5624))) else { fail NotFound {} }
+        assert g.lemma == "ὠφέλιμος"
+        assert g.usage == "profit(-able)."
+        assert d.lookup(hebrew(8675)) is .Missing(_)
+        assert d.lookup(greek(5625)) is .Missing(_)
+        assert d.lookup(hebrew(99999)) is .Missing(_)
+    }
+}
+
+test "numbers Strong left unused are reported as unused" {
+    provide { std.sys.Host } {
+        let d = bundled()?
+        assert d.lookup(greek(2717)) is .Unused(_)
+        assert d.lookup(greek(3203)) is .Unused(_)
+        assert d.lookup(greek(3302)) is .Unused(_)
+        assert d.lookup(greek(2716)) is .Found(_)
+        assert d.lookup(greek(3303)) is .Found(_)
+    }
+}
+
+test "lookup_str normalizes its input" {
+    provide { std.sys.Host } {
+        let d = bundled()?
+        for text in ["H430", "h0430", " H00430 "] {
+            let .Some(e) = found(d.lookup_str(text, .None)?) else { fail NotFound {} }
+            assert e.id == hebrew(430)
+        }
+        let .Some(g) = found(d.lookup_str("0026", .Some(Language.Greek))?) else { fail NotFound {} }
+        assert g.id == greek(26)
+        let .Some(h) = found(d.lookup_str("430", .Some(Language.Hebrew))?) else { fail NotFound {} }
+        assert h.id == hebrew(430)
+        let rejected = try {
+            let _ = d.lookup_str("430", .None)?
+            false
+        } catch {
+            InvalidNumber { problem, .. } => problem == .NoLanguage,
+        }
+        assert rejected
+    }
+}
+
+test "variant forms are kept apart from the pronunciation" {
+    provide { std.sys.Host } {
+        let d = bundled()?
+        let .Some(g) = found(d.lookup(greek(683))) else { fail NotFound {} }
+        assert g.pronunciation == "ap-o-theh'-om-ahee"
+        assert g.variants == "or ἀπώθομαι ap-o'-thom-ahee"
+        let .Some(h) = found(d.lookup(hebrew(433))) else { fail NotFound {} }
+        assert h.pronunciation == "el-o'-ah"
+        assert h.variants == "rarely (shortened) >eloahh {el-o'-ah"
+    }
+}
+
+test "prefix search ignores case, accents and aleph marks" {
+    provide { std.sys.Host } {
+        let d = bundled()?
+        assert ids(d.search("agap", .None, 10)) == ["G25", "G26", "G27"]
+        assert ids(d.search("AGAPĒ", .Some(Language.Greek), 10)) == ["G26", "G27"]
+        assert ids(d.search("elohiym", .Some(Language.Hebrew), 10)) == ["H430"]
+        assert ids(d.search("'elohiym", .None, 10)) == ["H430"]
+        assert ids(d.search("λόγ", .None, 10)) == ["G3051", "G3052", "G3056", "G3057"]
+        assert ids(d.search("ΛΌΓΟΣ", .None, 10)) == ["G3056"]
+        assert ids(d.search("agap", .Some(Language.Hebrew), 10)).is_empty()
+        assert ids(d.search("a", .None, 2)) == ["H1", "H2"]
+        assert d.search("", .None, 10).is_empty()
+        assert d.search("'", .None, 10).is_empty()
+        assert d.search("zzzz", .None, 10).is_empty()
+    }
+}
+
+test "parse accepts a minimal table" {
+    let d = Dictionary.parse("$HEADER\n$ROW_H1\n", "$HEADER\n")?
+    assert d.count(.Hebrew) == 1
+    assert d.count(.Greek) == 0
+    assert d.lookup(hebrew(1)) is .Found(_)
+    assert d.lookup(greek(1)) is .Missing(_)
+}
+
+test "parse rejects malformed tables with the line at fault" {
+    assert data_error_line("", "$HEADER\n") == 1
+    assert data_error_line("wrong header\n$ROW_H1\n", "$HEADER\n") == 1
+    assert data_error_line("$HEADER\nH1\tonly three\tcolumns\n", "$HEADER\n") == 2
+    assert data_error_line("$HEADER\n${ROW_H1.replace("H1\t", "H2\t")}\n", "$HEADER\n") == 2
+    assert data_error_line("$HEADER\n${ROW_H1.replace("H1\t", "G1\t")}\n", "$HEADER\n") == 2
+    assert data_error_line("$HEADER\n$ROW_H1\n${ROW_H1.replace("H1\t", "H2\t")}x,y\n", "$HEADER\n") == 3
+    assert data_error_line("$HEADER\n$ROW_H1\n", "$HEADER\n$ROW_H1\n") == 2
+}
